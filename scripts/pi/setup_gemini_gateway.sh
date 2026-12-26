@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run as the VPS user. Start with guest access unless a cookie is supplied privately later.
 set -euo pipefail
-revision=ec307c0ba80195164219b274da9c9055d5a48824
+revision=6e99d54bf74a1a7e3849f80903440b6b73ad5ac0
 app=/opt/gemini-fastapi
 config=/etc/gemini-fastapi
 unit=/etc/systemd/system/gemini-fastapi.service
