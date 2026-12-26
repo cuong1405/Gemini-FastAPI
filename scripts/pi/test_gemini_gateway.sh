@@ -105,7 +105,7 @@ for (const id of process.argv.slice(1)) {
       context.messages.push({role:"toolResult",toolCallId:editId,toolName:"edit",isError:false,timestamp:Date.now(),
         content:[{type:"text",text:"Edit succeeded."}]});
       const expected="XML title updated.";
-      context.messages.push(user("Done. No more calls. Set answer to exactly "+expected));
+      context.messages.push(user("Done. No more calls. Set answer to this exact JSON string value including punctuation: "+JSON.stringify(expected)));
       await step(context,null,expected,"answer");
     }
     if (editId===toolCallId) {
