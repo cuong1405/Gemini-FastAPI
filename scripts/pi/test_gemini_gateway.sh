@@ -26,7 +26,7 @@ if (!apiKey) process.exit(1);
 const model = {
   id: "", provider: "gemini-web", api: "openai-completions",
   baseUrl: "http://127.0.0.1:8000/v1", reasoning: false, input: ["text"],
-  contextWindow: 32768, maxTokens: 4096,
+  contextWindow: 131072, maxTokens: 4096,
   cost: {input:0, output:0, cacheRead:0, cacheWrite:0},
   compat: {supportsDeveloperRole:false, supportsStore:false}
 };
@@ -44,6 +44,7 @@ const available = new Set((await catalog.json()).data.map(m=>m.id));
 const newText = "<title>Công ty &amp; Co</title>";
 const system = {role:"system",timestamp:Date.now(),content:"You are a coding assistant. Call the host tools.",
   toolsAdded:[tool("read",["path"]),tool("edit",["path","oldText","newText"])]};
+const sessionKey="pi:"+crypto.randomUUID();
 async function step(context, name, args, kind) {
   const id = crypto.randomUUID();
   const start = Date.now();
@@ -52,7 +53,7 @@ async function step(context, name, args, kind) {
   console.log(new Date().toISOString(),label,"started");
   try {
     const response = await stream(model,context,{
-      apiKey, headers:{"X-Pi-Smoke":id}, signal, maxRetries:0
+      apiKey, onPayload:p=>({...p,prompt_cache_key:sessionKey}), headers:{"X-Pi-Smoke":id}, signal, maxRetries:0
     }).result();
     if(response.stopReason!=="toolUse") {
       const msg = response.errorMessage || "";

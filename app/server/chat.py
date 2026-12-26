@@ -59,6 +59,7 @@ from app.models import (
     ToolChoiceFunction,
     ToolChoiceTypes,
 )
+from app.server import pi_window
 from app.server.media import ProcessedImageData, _Downloads
 from app.server.middleware import (
     get_temp_dir,
@@ -210,6 +211,8 @@ class _Sent:
     session: ChatSession
     model: str  # resolved; what the chat is stored under
     prepared: list[AppMessage]  # with the tool and output instructions; what is stored
+
+    continued: bool = False
 
     def persist(
         self, reply: str | list[AppContentItem] | None, tool_calls: list[AppToolCall] | None
@@ -848,6 +851,7 @@ async def _send_request(
     tmp_dir: Path,
     stream: bool,
     fresh: bool = False,
+    continuation=None,
     trace: str = "",
 ) -> _Sent:
     """Continue the stored chat that `history` extends, or open a new one, and send the rest.
@@ -872,6 +876,25 @@ async def _send_request(
     needs_upload = _requires_upload(prepared)
     found = None if fresh else await _find_reusable_session(resolved_model, prepared, needs_upload)
 
+    if continuation:
+        cursor, delta = continuation
+        conv = cursor.conversation
+        try:
+            owner = await pool.acquire(conv.client_id)
+            if (
+                owner.id == conv.client_id
+                and _is_reusable_chat(conv, owner)
+                and not owner.signed_out()
+            ):
+                found = (
+                    owner.start_chat(
+                        metadata=list(conv.metadata), model=owner.usable_model(resolved_model)
+                    ),
+                    delta,
+                    conv,
+                )
+        except Exception:
+            logger.warning("Pi chat unavailable. Replaying bounded history.")
     if found:
         session, remain, stored_conv = found
         if not remain:
@@ -879,7 +902,11 @@ async def _send_request(
         client = cast(GeminiClientWrapper, session.geminiclient)
         if gem_id := await _resolve_system_prompt_gem(client, system_prompt):
             session.gem = gem_id
-        to_send = _prepare_messages_for_model(remain, tools, tool_choice, instructions, False)
+        to_send = (
+            remain
+            if continuation
+            else _prepare_messages_for_model(remain, tools, tool_choice, instructions, False)
+        )
         logger.debug(
             f"Reused session {reprlib.repr(session.metadata)} - sending {len(to_send)} prepared messages."
         )
@@ -954,7 +981,13 @@ async def _send_request(
         unavailable = isinstance(e, AuthError) or client.signed_out()
         code = status.HTTP_503_SERVICE_UNAVAILABLE if unavailable else status.HTTP_502_BAD_GATEWAY
         raise HTTPException(status_code=code, detail=str(e)) from e
-    return _Sent(output, session, resolved_model, prepared)
+    return _Sent(
+        output,
+        session,
+        resolved_model,
+        prepared,
+        bool(continuation and found and cid_of(session.metadata) == cid_of(found[2].metadata)),
+    )
 
 
 class StreamingOutputFilter:
@@ -1661,7 +1694,12 @@ async def _pi_completion(
 ):
     try:
         adapter = PiTools(request)
-        messages = adapter.prepare(convert_to_app_messages(request.messages))
+        history = convert_to_app_messages(request.messages)
+        logical = adapter.prepare(history)
+        roles = ["system", *[m.role for m in history]]
+        messages = pi_window.window(logical, roles)
+        key = request.prompt_cache_key or ""
+        cursor, delta = pi_window.take(key, model, logical)
     except ValueError as exc:
         raise HTTPException(400, "Invalid Pi tool history or declaration") from exc
 
@@ -1676,6 +1714,7 @@ async def _pi_completion(
             tmp_dir=tmp_dir,
             stream=True,
             fresh=True,
+            continuation=(cursor, delta) if cursor and not attempt else None,
             trace=trace,
         )
         # Candidate.text HTML-decodes XML entities. Only text_delta is lossless.
@@ -1696,7 +1735,7 @@ async def _pi_completion(
             # No part of the rejected batch has been emitted to the client.
             logger.warning("Invalid Pi JSON. Retrying once before emitting any tool calls.")
             messages = [
-                *messages,
+                *logical,
                 AppMessage(
                     role="user",
                     content=(
@@ -1705,6 +1744,7 @@ async def _pi_completion(
                     ),
                 ),
             ]
+            messages = pi_window.window(messages, [*roles, "user"])
 
     if trace:
         logger.info(
@@ -1714,7 +1754,34 @@ async def _pi_completion(
             bool(cid_of(sent.session.metadata)),
         )
     sent.persist(answer, calls)
-    p, c, total, _ = calculate_usage(messages, answer, calls, None)
+    p, c, total, _ = calculate_usage(logical, answer, calls, None)
+    transmitted = pi_window.size(delta if sent.continued else messages)
+    used = (
+        (cursor.used if sent.continued else 0)
+        + transmitted
+        + sum(len(x.encode()) for x in parts)
+        + 80
+    )
+    logger.info(
+        "{} Pi continued={} logical_tokens={} sent_bytes={} window_bytes={}",
+        trace,
+        sent.continued,
+        p,
+        transmitted,
+        used,
+    )
+    if cid_of(sent.session.metadata) and not attempt:
+        owner = sent.session.geminiclient
+        conv = ConversationInStore(
+            client_id=owner.id,
+            model=model,
+            metadata=list(sent.session.metadata),
+            messages=[],
+            chat_scope=owner.chat_scope(_use_temporary_chat_mode()),
+            chat_mode=g_config.gemini.chat_mode.value,
+        )
+        assistant = AppMessage(role="assistant", content=answer or None, tool_calls=calls or None)
+        pi_window.remember(key, adapter.prepare([*history, assistant]), used, conv)
     usage = {"prompt_tokens": p, "completion_tokens": c, "total_tokens": total}
     meta = {
         "id": f"chatcmpl-{uuid.uuid4()}",
@@ -1800,11 +1867,16 @@ async def create_chat_completion(
         extra_instr,
     )
 
+    pi_summary = os.getenv("GEMINI_PI_TOOLS") == "1" and raw_request.headers.get("X-Pi-Web") == "1"
+    if pi_summary:
+        msgs = pi_window.window(msgs, [m.role for m in msgs])
+
     completion_id = f"chatcmpl-{uuid.uuid4()}"
     created_time = int(datetime.now(tz=UTC).timestamp())
     sent = await _send_request(
         resolved_model=model,
-        history=app_messages,
+        fresh=pi_summary,
+        history=msgs if pi_summary else app_messages,
         prepared=msgs,
         tools=request.tools,
         tool_choice=request.tool_choice,

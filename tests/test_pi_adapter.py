@@ -156,3 +156,47 @@ async def test_probe_stalled_cleanup(monkeypatch):
     with pytest.raises(chat.HTTPException) as exc:
         await asyncio.wait_for(chat._pi_probe(Request(), None, "test", None, "probe"), timeout=2)
     assert exc.value.status_code == 499
+
+
+@pytest.mark.parametrize("change", ["append", "drift", "session", "large"])
+def test_pi_cursor(api, body, change):
+    body["prompt_cache_key"] = "pi:test"
+    api.upstream.replies.append(reply(json.dumps({"calls": [CALL]})))
+    message = api.post(URL, json=body).json()["choices"][0]["message"]
+    body["messages"].extend(
+        [
+            message,
+            {
+                "role": "tool",
+                "tool_call_id": message["tool_calls"][0]["id"],
+                "content": "result" + ("x" * 120000 if change == "large" else "") + "end",
+            },
+        ]
+    )
+    if change == "session":
+        body["prompt_cache_key"] = "pi:another"
+    if change == "drift":
+        body["messages"][0]["content"] = "new assignment"
+    api.upstream.replies.append(reply('{"answer":"ok"}'))
+    result = api.post(URL, json=body).json()
+    sent = api.upstream.sent[-1]
+    assert (sent.continues is not None) == (change == "append")
+    assert "result" in sent.text
+    assert "end" in sent.text
+    if change == "append":
+        assert "edit me" not in sent.text
+    if change == "large":
+        assert "omitted middle" in sent.text
+        assert len(sent.text) < 73728
+        assert result["usage"]["prompt_tokens"] > 32000
+
+
+def test_pi_summary(api, body):
+    del body["tools"]
+    body["messages"][0]["content"] = "start" + "x" * 400000 + "finish"
+    api.upstream.replies.append(reply("ok"))
+    assert api.post(URL, json=body, headers={"X-Pi-Web": "1"}).status_code == 200
+    sent = api.upstream.sent[-1].text
+    assert len(sent) < 73728
+    assert "start" in sent
+    assert "finish" in sent
