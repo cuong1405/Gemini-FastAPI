@@ -182,6 +182,7 @@ def test_pi_cursor(api, body, change):
     assert (sent.continues is not None) == (change == "append")
     assert "result" in sent.text
     assert "end" in sent.text
+    assert "No direct access to Pi tools, files or Odoo" in sent.text.split("## Next action")[-1]
     assert "Pi executed these calls on the VPS" in sent.text.split("## Next action")[-1]
     if change == "append":
         assert "edit me" not in sent.text
@@ -262,6 +263,7 @@ def test_pi_handoff(api, body, status):
     assert "<|im_start|>" not in prompt
     assert "STRUCTURED JSON PROTOCOL" not in prompt
     assert "Check exact XML." in prompt
+    assert "No direct access to Pi tools, files or Odoo" in prompt
     assert "apply only inside answer" in prompt
     assert '"additionalProperties":false' in prompt
 
@@ -283,6 +285,7 @@ def test_correction_uses_same_chat(api, body):
     original, correction = api.upstream.sent
     assert original.continues is None
     assert correction.continues is not None
+    assert "No direct access to Pi tools, files or Odoo" in correction.text
     assert "Earlier results stand" in correction.text
     assert "calls" in correction.text
     assert "Never report a format error" in correction.text

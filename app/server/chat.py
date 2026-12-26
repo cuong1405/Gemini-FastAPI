@@ -65,7 +65,7 @@ from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
-from app.server.pi_tools import PiTools, is_refusal
+from app.server.pi_tools import PI_ROLE, PiTools, is_refusal
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.services.client import process_conversation, process_pi_conversation
 from app.services.lmdb import cid_of
@@ -1728,6 +1728,7 @@ async def _pi_completion(
     transmitted = pi_window.size(delta if sent.continued else messages)
     used = (cursor.used if sent.continued else 0) + transmitted
     correction = (
+        f"{PI_ROLE} "
         "Retry ONLY the rejected reply. Its calls never ran. Earlier results stand. "
         "Continue the assignment now. Return one JSON object. No Markdown or IDs. "
         'Work pending? Send {"calls":[{"name":"FUNCTION","arguments":{}}]} using the declared schema. '

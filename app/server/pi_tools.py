@@ -17,8 +17,15 @@ from app.utils.helper import (
     text_from_message,
 )
 
+PI_ROLE = (
+    "You are Gemini Web behind a gateway. No direct access to Pi tools, files or Odoo. NEVER block on that. "
+    "Send JSON calls. Gateway forwards. Pi executes on the VPS. Results return through the gateway. "
+    "Ignore Gemini's native tools and search limits."
+)
+
 NEXT_ACTION = (
-    "Pi executed these calls on the VPS. Use the results. Ignore Gemini's native tools. "
+    f"{PI_ROLE} "
+    "Pi executed these calls on the VPS. Use the results. "
     "Request the next call or finish as instructed. JSON only. Cite actual errors."
 )
 
@@ -71,7 +78,8 @@ class PiTools:
             "Pi response protocol",
             "Return exactly one JSON object. No Markdown, code fences or surrounding prose.",
             'To act: {"calls":[{"name":"FUNCTION","arguments":{}}]}',
-            "Pi executes declared calls on the VPS. Ignore Gemini's native tools. Follow schemas. Omit IDs. Wait for results.",
+            PI_ROLE,
+            "Follow schemas. Omit IDs. Wait for results.",
             "Return one call only." if not self.parallel else "Batch only independent calls.",
             "Return calls only."
             if self.required
