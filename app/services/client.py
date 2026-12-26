@@ -111,6 +111,10 @@ class GeminiClientWrapper(GeminiClient):
             "close_delay": config.close_delay,
             "verbose": config.verbose,
         }
+        # Leave time for recovery within the Pi route deadline.
+        if os.getenv("GEMINI_PI_TOOLS") == "1":
+            init_kwargs["watchdog_timeout"] = min(config.watchdog_timeout, 60)
+            init_kwargs["timeout"] = min(config.timeout, 180)
         if self._cfg_impersonate is not None:
             init_kwargs["impersonate"] = self._cfg_impersonate
         try:

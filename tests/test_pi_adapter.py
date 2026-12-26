@@ -109,7 +109,7 @@ def test_probe(api, body):
 
 
 @pytest.mark.anyio
-async def test_probe_disconnect(monkeypatch):
+async def test_pi_disconnect():
     import asyncio
 
     from app.server import chat
@@ -127,15 +127,14 @@ async def test_probe_disconnect(monkeypatch):
             await asyncio.sleep(0)
             return True
 
-    monkeypatch.setattr(chat, "_pi_completion", wait)
     with pytest.raises(chat.HTTPException) as exc:
-        await chat._pi_probe(Request(), None, "test", None, "probe")
+        await chat._guard_pi(Request(), wait(), "pi", 240)
     assert exc.value.status_code == 499
     assert cancelled.is_set()
 
 
 @pytest.mark.anyio
-async def test_probe_stalled_cleanup(monkeypatch):
+async def test_pi_stalled_cleanup(monkeypatch):
     import asyncio
 
     from app.server import chat
@@ -151,10 +150,9 @@ async def test_probe_stalled_cleanup(monkeypatch):
             await asyncio.sleep(0)
             return True
 
-    monkeypatch.setattr(chat, "_pi_completion", wait)
     monkeypatch.setattr(chat, "_PI_CANCEL_GRACE", 0.01)
     with pytest.raises(chat.HTTPException) as exc:
-        await asyncio.wait_for(chat._pi_probe(Request(), None, "test", None, "probe"), timeout=2)
+        await asyncio.wait_for(chat._guard_pi(Request(), wait(), "pi", 240), timeout=2)
     assert exc.value.status_code == 499
 
 
@@ -200,3 +198,52 @@ def test_pi_summary(api, body):
     assert len(sent) < 73728
     assert "start" in sent
     assert "finish" in sent
+
+
+def test_large_replay_leaves_room_for_tool_results(api, body):
+    from app.server import pi_window
+
+    body["prompt_cache_key"] = "pi:replay"
+    body["messages"][0]["content"] = "assignment" + "x" * 145000 + "tail"
+    api.upstream.replies.append(reply(json.dumps({"calls": [CALL]})))
+    message = api.post(URL, json=body).json()["choices"][0]["message"]
+    first = api.upstream.sent[-1].text
+    assert "assignment" in first
+    assert "tail" in first
+    assert len(first.encode()) < pi_window.REPLAY
+    body["messages"].extend(
+        [
+            message,
+            {
+                "role": "tool",
+                "tool_call_id": message["tool_calls"][0]["id"],
+                "content": "result" + "y" * 18000,
+            },
+        ]
+    )
+    api.upstream.replies.append(reply('{"answer":"done"}'))
+    result = api.post(URL, json=body).json()
+    assert result["usage"]["prompt_tokens"] > 50000
+    sent = api.upstream.sent[-1]
+    assert sent.continues is not None
+    assert "assignment" not in sent.text
+    assert "result" in sent.text
+
+
+def test_pi_deadline_cancels_generation(api, body, monkeypatch):
+    import asyncio
+
+    from app.server import chat
+
+    stopped = []
+
+    async def slow(*args):
+        try:
+            await asyncio.sleep(60)
+        finally:
+            stopped.append(True)
+
+    monkeypatch.setattr(chat, "_PI_DEADLINE", 0.02)
+    monkeypatch.setattr(chat, "_pi_completion", slow)
+    assert api.post(URL, json=body).status_code == 504
+    assert stopped == [True]

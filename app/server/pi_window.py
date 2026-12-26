@@ -12,7 +12,8 @@ from app.models import AppMessage, ConversationInStore
 from app.utils.helper import text_from_message
 
 LIMIT = 24576 * 3
-RECENT = 8192 * 3
+REPLAY = LIMIT // 2
+MIN_HISTORY = 12 * 1024
 
 
 def size(messages):
@@ -72,8 +73,12 @@ def clip(text, budget):
     return raw[:half].decode(errors="ignore") + marker + raw[-half:].decode(errors="ignore")
 
 
-def window(messages, roles):
-    if size(messages) <= LIMIT:
+def window(messages, roles, *, replay=False):
+    # Leave half the chat for deltas. Large tool catalogs need extra room:
+    # never truncate declarations or reject a previously valid system prompt.
+    system = sum(size([m]) for m in messages if m.role == "system")
+    limit = min(LIMIT, max(REPLAY, system + MIN_HISTORY)) if replay else LIMIT
+    if size(messages) <= limit:
         return messages
     # Keep system instructions verbatim. Group each assistant with all its results.
     selected = {i: m for i, m in enumerate(messages) if m.role == "system"}
@@ -88,14 +93,15 @@ def window(messages, roles):
             groups[-1].append(i)
         else:
             groups.append([i])
-    remaining = LIMIT - size(selected.values()) - 512
+    remaining = limit - system - 512
+    reserve = remaining // 2
     if not groups or remaining < 2048:
         raise HTTPException(413, "Pi system and tools exceed Gemini replay budget")
     # Reserve room for the newest exchange before adding earlier task instructions.
     for i in dict.fromkeys(users[-1:] + users[:1] + users[-3:-1][::-1]):
         if i == groups[-1][0]:
             continue
-        budget = min(8192, remaining - min(RECENT, remaining // 2) // 2)
+        budget = min(8192, remaining - reserve)
         if budget < 512:
             break
         m = messages[i]
@@ -115,6 +121,8 @@ def window(messages, roles):
             share = (remaining - fixed) // max(count, 1) - 80
             if share < 512:
                 if group == groups[-1]:
+                    if limit < LIMIT:
+                        return window(messages, roles)
                     raise HTTPException(413, "Pi tool batch too large. Split the calls.")
                 break
             batch = [
@@ -136,7 +144,7 @@ def window(messages, roles):
         + [marker]
         + [selected[i] for i in sorted(selected) if selected[i].role != "system"]
     )
-    if size(result) > LIMIT:
+    if size(result) > limit:
         raise HTTPException(413, "Pi replay exceeds Gemini budget")
     return result
 

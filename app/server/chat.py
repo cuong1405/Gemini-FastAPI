@@ -1658,24 +1658,24 @@ async def list_models():
 
 
 _PI_CANCEL_GRACE = 2.0
+_PI_DEADLINE = 240.0
 
 
-async def _pi_probe(
-    raw: Request, request: ChatCompletionRequest, model: str, tmp_dir: Path, trace: str
-):
-    """Bound smoke requests even when the upstream library performs its own retries."""
-    logger.info("{} received model={}", trace, model)
-    task = asyncio.create_task(_pi_completion(request, model, tmp_dir, trace))
-    deadline = asyncio.get_running_loop().time() + 150
+async def _guard_pi(raw: Request, work, trace: str, timeout: float):
+    """Stop upstream retries before Pi's 300s timeout, or when Pi goes away."""
+    task = asyncio.create_task(work)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
         while not task.done():
             if await raw.is_disconnected():
                 logger.warning("{} client disconnected", trace)
-                raise HTTPException(499, "Smoke client disconnected")
-            if asyncio.get_running_loop().time() >= deadline:
+                raise HTTPException(499, "Pi client disconnected")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 logger.warning("{} gateway deadline exceeded", trace)
-                raise HTTPException(504, "Smoke gateway deadline exceeded")
-            await asyncio.wait([task], timeout=0.5)
+                raise HTTPException(504, "Gemini gateway deadline exceeded")
+            await asyncio.wait([task], timeout=min(remaining, 0.5))
         return task.result()
     finally:
         if not task.done():
@@ -1685,7 +1685,13 @@ async def _pi_probe(
             if pending:
                 logger.warning("{} interrupting stalled transport cleanup", trace)
                 task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+                await asyncio.wait([task], timeout=_PI_CANCEL_GRACE)
+        if task.done():
+            if not task.cancelled():
+                task.exception()
+        else:
+            logger.warning("{} transport still closing after cancellation", trace)
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         logger.info("{} finished", trace)
 
 
@@ -1697,7 +1703,7 @@ async def _pi_completion(
         history = convert_to_app_messages(request.messages)
         logical = adapter.prepare(history)
         roles = ["system", *[m.role for m in history]]
-        messages = pi_window.window(logical, roles)
+        messages = pi_window.window(logical, roles, replay=True)
         key = request.prompt_cache_key or ""
         cursor, delta = pi_window.take(key, model, logical)
     except ValueError as exc:
@@ -1744,7 +1750,7 @@ async def _pi_completion(
                     ),
                 ),
             ]
-            messages = pi_window.window(messages, [*roles, "user"])
+            messages = pi_window.window(messages, [*roles, "user"], replay=True)
 
     if trace:
         logger.info(
@@ -1856,8 +1862,15 @@ async def create_chat_completion(
                 trace = f"pi-smoke:{uuid.UUID(probe_id)}"
             except ValueError as exc:
                 raise HTTPException(400, "Expected UUID smoke ID") from exc
-            return await _pi_probe(raw_request, request, model, tmp_dir, trace)
-        return await _pi_completion(request, model, tmp_dir)
+        else:
+            trace = f"pi:{uuid.uuid4()}"
+        logger.info("{} received model={}", trace, model)
+        return await _guard_pi(
+            raw_request,
+            _pi_completion(request, model, tmp_dir, trace),
+            trace,
+            150 if probe_id else _PI_DEADLINE,
+        )
 
     app_messages = convert_to_app_messages(request.messages)
     msgs = _prepare_messages_for_model(
@@ -1873,7 +1886,7 @@ async def create_chat_completion(
 
     completion_id = f"chatcmpl-{uuid.uuid4()}"
     created_time = int(datetime.now(tz=UTC).timestamp())
-    sent = await _send_request(
+    send = _send_request(
         resolved_model=model,
         fresh=pi_summary,
         history=msgs if pi_summary else app_messages,
@@ -1885,6 +1898,9 @@ async def create_chat_completion(
         stream=bool(request.stream),
     )
 
+    sent = (
+        await _guard_pi(raw_request, send, "pi-summary", _PI_DEADLINE) if pi_summary else await send
+    )
     resp_or_stream = sent.output
     if not isinstance(resp_or_stream, ModelOutput):  # which is what `stream` asked for
         return _create_real_streaming_response(
