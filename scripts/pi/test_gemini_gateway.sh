@@ -55,14 +55,21 @@ async function step(context, name, args, kind) {
     const response = await stream(model,context,{
       apiKey, onPayload:p=>({...p,prompt_cache_key:sessionKey}), headers:{"X-Pi-Smoke":id}, signal, maxRetries:0
     }).result();
-    if(response.stopReason!=="toolUse") {
+    if(response.stopReason!==(name ? "toolUse" : "stop")) {
       const msg = response.errorMessage || "";
-      const code = msg.match(/\b(?:400|401|403|404|429|500|502|503|504)\b/)?.[0];
+      const code = msg.match(/\b(?:400|401|403|404|422|429|500|502|503|504)\b/)?.[0];
       throw new Error(signal.aborted ? "client deadline" :
         "stop="+response.stopReason+" "+(code ? "HTTP "+code : "")+
         (/quota|rate limit/i.test(msg) ? " quota or rate limit" : ""));
     }
     const calls = response.content.filter(x=>x.type==="toolCall");
+    if (!name) {
+      assert.equal(calls.length,0);
+      const answer=response.content.filter(x=>x.type==="text").map(x=>x.text).join("");
+      assert.equal(answer,args,"gateway must unwrap answer");
+      console.log(label,"PASS",Date.now()-start,"ms");
+      return;
+    }
     assert.equal(calls.length,1,"expected exactly one call");
     const [call] = calls;
     assert.equal(call.name,name,"unexpected tool");
@@ -94,6 +101,13 @@ for (const id of process.argv.slice(1)) {
     context.messages.push({role:"toolResult",toolCallId,toolName:"read",isError:false,timestamp:Date.now(),
       content:[{type:"text",text:"<root>\n"+oldText+"\n</root>"}]});
     const editId=await step(context,"edit",{path,oldText,newText},"edit-after-read");
+    if (editId && editId!==toolCallId) {
+      context.messages.push({role:"toolResult",toolCallId:editId,toolName:"edit",isError:false,timestamp:Date.now(),
+        content:[{type:"text",text:"Edit succeeded."}]});
+      const expected="Handoff: XML title updated.";
+      context.messages.push(user("Done. No more calls. Set answer to exactly "+expected));
+      await step(context,null,expected,"handoff");
+    }
     if (editId===toolCallId) {
       console.error(id,"FAIL reused tool call ID");
       process.exitCode=1;

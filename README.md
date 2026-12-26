@@ -1,162 +1,185 @@
-# Gemini-FastAPI
+# Gemini Web gateway for Pi
 
-[![Python 3.13](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-green.svg)](https://fastapi.tiangolo.com/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+Run Gemini Web on the same Linux host as [Pi](https://github.com/cuong1405/pi-odoo-agent/tree/gemini). Pi sends OpenAI Chat Completions requests to a loopback service. The service talks to Gemini through a signed-in browser session. Pi keeps the transcript, runs tools, enforces the review workflow and decides when to compact.
 
-[ English | [中文](README.zh.md) ]
+```text
+Pi + gemini-web.ts
+  → http://127.0.0.1:8000/v1/chat/completions
+  → Gemini-FastAPI (systemd)
+  → Gemini Web
+```
 
-Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API).
+This fork targets **Pi 1.11.0**, **gemini-helium** and **gemini-auto**. Both use text input, a 131,072-token logical context and a 4,096-token output setting. Gemini Web receives a smaller working set. Model availability, quotas and cookie lifetime depend on the Google account.
 
-**Call Gemini's web-based models via API without an API Key, completely free!**
+**Already installed?** Go to [daily operations](#daily-operations). The installer refuses to overwrite an existing deployment.
 
-## Features
+## Install the gateway
 
-- **No Google API key**: authenticates with the cookies of a signed-in Gemini web session.
-- **Three API surfaces**: OpenAI Chat Completions, OpenAI Responses, and Gemini-native `generateContent`.
-- **Streaming, tool calling and structured output** on every surface.
-- **Multi-modal**: image and file input, and image generation.
-- **Google Search included**: answers can draw on Gemini's built-in web search.
-- **Conversation reuse**: a follow-up request continues the same Google chat instead of resending the history.
-- **Multiple accounts**: requests are spread across accounts, each with its own proxy.
-
-## Quick Start
-
-You need Python 3.13+, [uv](https://docs.astral.sh/uv/), and a Google account that can use [Gemini](https://gemini.google.com/). To run in a container instead, see [Docker](#docker).
+Use the Pi user's shell on a systemd host with sudo, Git, uv, ripgrep, curl, nano and `ss`. The installer uses `/usr/bin/python3` (3.13 or newer) and needs port 8000 free. No Docker or Odoo installation is required.
 
 ```bash
-git clone https://github.com/Nativu5/Gemini-FastAPI.git
+git clone --branch pi-gateway https://github.com/cuong1405/Gemini-FastAPI.git
 cd Gemini-FastAPI
-uv sync
+bash scripts/pi/setup_gemini_gateway.sh
+sudo /opt/gemini-fastapi/login.py
 ```
 
-Put your cookies ([how to get them](#getting-your-cookies)) in `config/config.yaml`:
+The installer creates a separate, pinned checkout under `/opt` and starts in guest mode. For sign-in, open Gemini in a signed-in browser, inspect a request to `gemini.google.com` in the Network panel and copy its **Cookie request header**. Paste the single line into the editor opened by `login.py`, save and exit. Wait for `Signed-in gateway healthy.` The helper restarts the service and restores the previous configuration if the health check fails.
 
-```yaml
-gemini:
-  clients:
-    - id: "client-a"
-      cookies: "__Secure-1PSID=...; __Secure-1PSIDTS=...; ..."
-```
+Keep the Google cookies on the gateway. Never paste them into Pi, shell arguments, logs or Git. The gateway sends prompts and tool output to Google. Only use it with material you can share there.
 
-Start the server, which listens on `http://localhost:8000`:
+## Connect Pi
+
+Run these steps as the user who runs Pi. The commands assume the companion [pi-odoo-agent](https://github.com/cuong1405/pi-odoo-agent/tree/gemini) checkout is on the `gemini` branch at `~/pi-odoo-agent`.
+
+### 1. Install the extension and local key
 
 ```bash
-uv run python run.py
+mkdir -p ~/.pi/agent/extensions
+install -m 644 ~/pi-odoo-agent/extensions/gemini-web.ts ~/.pi/agent/extensions/
+# Update the review gate only on existing Odoo harness installations.
+if test -f ~/.pi/agent/extensions/require-review-gate.ts; then
+  install -m 644 ~/pi-odoo-agent/extensions/require-review-gate.ts ~/.pi/agent/extensions/
+fi
+(
+  set -eu
+  umask 077
+  key=$(mktemp ~/.pi/agent/gemini-web.key.XXXXXX)
+  trap 'rm -f "$key"' EXIT
+  sudo python3 -c 'import json; print(json.load(open("/etc/gemini-fastapi/config.yaml"))["server"]["api_key"])' > "$key"
+  mv "$key" ~/.pi/agent/gemini-web.key
+)
 ```
 
-Model names come from Google and differ between accounts, so list them first and use one in a request:
+Pi reads this local API key when it connects. The Google session stays in the service configuration.
+
+### 2. Register the provider
+
+Merge the `gemini-web` entry into `~/.pi/agent/models.json`. Keep other providers. Replace `/home/ubuntu` with your home directory if needed.
+
+```json
+{
+  "providers": {
+    "gemini-web": {
+      "api": "openai-completions",
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "apiKey": "!cat /home/ubuntu/.pi/agent/gemini-web.key",
+      "headers": { "X-Pi-Web": "1" },
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsStore": false,
+        "supportsUsageInStreaming": true
+      },
+      "models": [
+        {
+          "id": "gemini-helium",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 4096
+        },
+        {
+          "id": "gemini-auto",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}
+```
+
+### 3. Configure compaction
+
+Run the companion helper after the provider exists. It reads both JSON files, backs them up once with the suffix `.before-gemini-128k` and updates the two Gemini models. It preserves other providers' settings.
 
 ```bash
-curl http://localhost:8000/v1/models
+test -e ~/.pi/agent/settings.json || printf '{}\n' > ~/.pi/agent/settings.json
+python3 ~/pi-odoo-agent/tools/configure_gemini_web.py
 ```
+
+The helper sets `reserveTokens` to 16,384 and `keepRecentTokens` to 20,000 under `compaction.modelOverrides` for each model. Leave automatic compaction enabled. Restart Pi and resume the existing session. Select `/model gemini-web/gemini-helium` or `/model gemini-web/gemini-auto`. The footer should show **131k**.
+
+## Verify a tool round trip
 
 ```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "MODEL_FROM_THE_LIST", "messages": [{"role": "user", "content": "Hello"}]}'
+/opt/gemini-fastapi/smoke.sh gemini-helium gemini-auto
+sudo journalctl -u gemini-fastapi -n 150 -o cat | rg 'pi-smoke:.*Pi continued='
 ```
 
-### Getting your cookies
+The smoke script uses the standard Pi release layout under `~/.pi/agent/install`. It sends live requests with synthetic XML through Pi's provider library. It never starts an agent or executes model-generated tools.
 
-1. Open [Gemini](https://gemini.google.com/) in a private window and sign in to the one account the server should use. With several accounts signed in, the server uses the first.
-2. Open Developer Tools (F12), go to **Network**, and reload the page.
-3. Select a request to `gemini.google.com`, such as `app` or `batchexecute`.
-4. Under **Request Headers**, copy the whole value of `cookie`.
-5. Close the private window without signing out, so the browser stops renewing the cookies you copied.
+Look for **read PASS**, **edit-after-read PASS** and **handoff PASS** on the same model. Match the probe IDs to the journal. A fresh read normally shows `continued=False` and a reused edit shows `continued=True`. An `edit-only` pass after a failed read proves only the standalone edit. The smoke test bypasses the installed Pi extension, so check the journal again during a real session to confirm reuse.
 
-> [!WARNING]
-> These cookies give access to your Google account. Keep them out of version control.
+## How tool calls and context work
 
-- **Use Firefox if cookies expire within hours.** Chromium-based browsers bind sessions to the device, so cookies copied from them cannot be renewed.
-- **Turn on [Gemini Apps activity](https://myactivity.google.com/product/gemini).** Without it Google can drop a chat at any time, and a multi-turn conversation loses its context.
+- **Tool calls.** With `GEMINI_PI_TOOLS=1`, [chat.py](app/server/chat.py) and [pi_tools.py](app/server/pi_tools.py) translate Pi's function declarations into a JSON protocol. The gateway buffers and validates the entire answer, requests at most one correction in the same chat and returns OpenAI tool calls. Recognized refusals surface as HTTP 422 without a correction. Pi executes them and supplies the results.
+- **Final answers.** Gemini sends one object such as `{"answer":"Blocked: missing fixture"}`. Pi receives only the text inside `answer`. Use `calls` while working. Never combine calls and a final status.
+- **Incremental requests.** The extension derives a key from Pi's session, model and latest compaction. The gateway sends only the appended messages when the previous transcript matches exactly, the chat is reusable and the delta fits. A changed prefix, expired cursor or service restart triggers a fresh replay. Cursors live in memory for up to 30 minutes, with at most 128 entries.
+- **Bounded replay.** [pi_window.py](app/server/pi_window.py) estimates a 24,576-token budget using 73,728 bytes including estimated message overhead. Fresh tool conversations target half that budget (36,864 bytes) to leave room for follow-ups. Large system instructions or tool batches can raise the target up to the full budget. The gateway keeps system instructions, prioritizes user instructions and recent exchanges, and groups calls with results. Oversized text can lose its middle. Omission markers tell Pi when to reread source ranges. An oversized system prompt or tool batch can return HTTP 413.
+- **Compaction.** Tool requests report estimated usage for the logical history even when the gateway sends a delta. The `X-Pi-Web` header also bounds tool-free summary requests. A summary can therefore omit older details. Keep requirements and verification evidence in files that Pi can reread.
 
-## Docker
+## Daily operations
 
 ```bash
-docker run -p 8000:8000 \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/cache:/app/cache \
-  -e CONFIG_SERVER__API_KEY="your-api-key-here" \
-  -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__COOKIES='your-cookie-header' \
-  -e GEMINI_COOKIE_PATH="/app/cache" \
-  ghcr.io/nativu5/gemini-fastapi
+curl -fsS http://127.0.0.1:8000/health
+sudo systemctl status gemini-fastapi
+sudo journalctl -u gemini-fastapi -f
 ```
 
-Or with Docker Compose:
-
-```yaml
-services:
-  gemini-fastapi:
-    image: ghcr.io/nativu5/gemini-fastapi:latest
-    ports:
-      - "8000:8000"
-    volumes:
-      # - ./config:/app/config      # Uncomment to use a custom config file
-      # - ./certs:/app/certs        # Uncomment to enable HTTPS with your certs
-      - ./data:/app/data
-      - ./cache:/app/cache
-    environment:
-      - CONFIG_SERVER__API_KEY=${API_KEY}
-      - CONFIG_GEMINI__CLIENTS__0__ID=client-a
-      - CONFIG_GEMINI__CLIENTS__0__COOKIES=${GEMINI_COOKIES}
-      - GEMINI_COOKIE_PATH=/app/cache # Must match the cache volume above
-    restart: on-failure:3
-```
-
-> [!IMPORTANT]
-> Mount both volumes. `/app/data` holds stored conversations and generated media. `/app/cache` holds the cookies the server refreshes, so you do not have to sign in again after recreating the container.
-
-## API
-
-| Endpoint | Description |
+| Symptom | Action |
 | --- | --- |
-| `GET /v1/models` | Models the configured accounts can serve. |
-| `POST /v1/chat/completions` | OpenAI Chat Completions: streaming, tools, image and file input, `response_format`. |
-| `POST /v1/responses` | OpenAI Responses: streaming, tools, image and file input, image generation, `text.format`. |
-| `GET /v1beta/models`, `GET /v1beta/models/{model}` | Gemini-native model listing. |
-| `POST /v1beta/models/{model}:generateContent` | Gemini-native generation. |
-| `POST /v1beta/models/{model}:streamGenerateContent` | Gemini-native streaming generation. |
-| `GET /health` | Readiness: storage and per-account status. |
-| `GET /media/{filename}` | Generated images and media. Responses link here with a signed token. |
+| HTTP 503, no available clients | Check the journal. If Google rejected the cookies, interrupt retries, run `sudo /opt/gemini-fastapi/login.py`, then continue the same Pi session. |
+| HTTP 401 | Check the local key path and repeat the key installation step if the gateway was reinstalled. |
+| HTTP 413 | Reduce active tool declarations or split large batches. Use targeted file reads with offset and limit. |
+| Pi still shows 33k | Verify the provider settings, restart Pi and resume the session. |
+| Every request shows `continued=False` | Check that the extension loaded and the model, compaction boundary and earlier messages stayed the same. |
 
-If `server.api_key` is set, send it as `Authorization: Bearer <key>`. The Gemini-native endpoints also accept the `x-goog-api-key` header and the `key` query parameter. A request to `/v1/models…` that sends its key either of those two ways is served by them as if it were `/v1beta/models…`, because that is where Google's SDKs send requests unless told otherwise. With no key set, the API and the media links are open to anyone who can reach the server.
+The gateway cancels tool generation when Pi disconnects or the 240-second deadline expires. A deadline returns HTTP 504 before Pi’s 300-second client timeout. The smoke test uses a separate 150-second deadline.
 
-### Compatibility
+### Files on the VPS
 
-Gemini Web offers fewer controls than the APIs this server imitates. A valid request is not rejected because of an option that cannot be forwarded.
+| Path | Purpose |
+| --- | --- |
+| `/opt/gemini-fastapi/src/` | Root-owned Git checkout, `.venv/`, `run.py`, application and tests |
+| `/opt/gemini-fastapi/{login.py,smoke.sh,purge.sh}` | Installed copies of [deployment helpers](scripts/pi/) |
+| `/etc/gemini-fastapi/config.yaml` | Active cookies, local API key and server settings, loaded by systemd at startup |
+| `/etc/systemd/system/gemini-fastapi.service` | Service unit with a dynamic user and loopback listener |
+| `/var/lib/gemini-fastapi/` | Working directory backed by `/var/lib/private/gemini-fastapi/` |
+| `cache/`, `data/lmdb/`, `data/media/` | Cookie cache, conversation database and media under the working directory |
+| `~/.pi/agent/` | Pi models, settings, `gemini-web.key` and `extensions/gemini-web.ts` |
 
-- **Ignored options.** `temperature`, `top_p`, output-token limits, `parallel_tool_calls`, Gemini `generationConfig` fields and safety settings are accepted and have no effect.
-- **Rejected input.** Malformed requests, and anything the server cannot resolve at all: a Files API `file_id`, a `cachedContent` handle, or earlier turns referenced by `previous_response_id` or `conversation` on `/v1/responses`. Send those turns in `input` instead.
-- **Errors use the envelope of the API that was called**: `{"error": {"message", "type", "param", "code"}}` on the OpenAI endpoints, `{"error": {"code", "message", "status"}}` on the Gemini-native endpoints. A malformed request is a `400` on both.
-- **Generated videos and audio are returned as links** in the reply text on every endpoint. Images are links too on the OpenAI endpoints, where `/v1/responses` adds an `image_generation_call` item for each; the Gemini-native endpoints return them as `inlineData` parts instead.
-- **Structured output is requested in the prompt** and checked by the server afterwards, because Gemini Web has no constrained decoding.
-  - With `strict: true`, a reply that does not match the schema is an error: `502`, or an error event when streaming.
-  - With `strict: false` (the default on both OpenAI surfaces) or JSON mode, the reply is returned as it is.
-  - Gemini-native `responseSchema` and `responseJsonSchema` are always best effort.
-  - A turn that returns a tool call is not checked against the response schema.
-- **Tool calls are requested in the prompt as well**, and checked once the reply is complete.
-  - A call to a tool the request does not offer is an error: `502`, or an error event when streaming. Any call under `tool_choice: "none"` or Gemini-native mode `NONE` counts as one.
-  - So is a call whose arguments fail the schema of a `strict: true` function, or of any function under Gemini-native modes `ANY` and `VALIDATED`. Other calls are returned even when their arguments miss the schema, with a warning in the log. An omitted `strict` is not enforced, and `/v1/responses` reports it back as `false`.
-  - Arguments keep their JSON types, except where only the text fits the parameter's schema: `10001` for a string parameter stays `"10001"`.
-- **Schemas the server cannot evaluate are still sent to the model, but not enforced**, and do not fail the request. That covers invalid JSON Schema, a `responseSchema` that does not translate to JSON Schema, a `$ref` that does not resolve (remote references are never fetched), and regex keywords that exceed `server.schema_validation_budget_seconds`. The one exception is a `responseJsonSchema` that is not valid JSON Schema, which is a `400`.
-- **Streaming with a schema** delivers the answer as one chunk, since JSON can only be validated once it is complete.
-- **Google's SDKs work with their default settings** for chats with text and images, streamed or not, and for `responseSchema` and function tools. Field names are accepted in camelCase or snake_case, as Google accepts them.
+### Update the existing branch checkout
 
-## Configuration
+The VPS tracks `pi-gateway`. A fresh installation starts on a detached, pinned revision. Check the branch and working tree first. For a pinned installation, review the target revision before changing it.
 
-Settings live in [`config/config.yaml`](config/config.yaml), and environment variables can override any of them. [CONFIG.md](CONFIG.md) covers both, along with accounts, chat modes, guests and rejected cookies, models, gems and input size.
+```bash
+cd /opt/gemini-fastapi/src
+sudo git status -sb
+sudo git fetch origin pi-gateway
+sudo git diff --stat HEAD FETCH_HEAD
+```
 
-## Maintenance
+For a clean `pi-gateway` branch with unchanged dependencies and service configuration, apply the reviewed update while Pi is idle.
 
-[`scripts/USAGE.md`](scripts/USAGE.md) covers the scripts for dumping and pruning the conversation store.
+```bash
+sudo git merge --ff-only FETCH_HEAD &&
+sudo systemctl restart gemini-fastapi &&
+curl -fsS --retry-connrefused --retry 20 --retry-delay 1 http://127.0.0.1:8000/health
+```
 
-## Acknowledgments
+A Git update leaves the installed helper copies, systemd unit, virtual environment and Pi extension unchanged. Review changes to those separately. Repeat the smoke test after updating.
 
-- [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API) - The underlying Gemini web API client
-- [zhiyu1998/Gemi2Api-Server](https://github.com/zhiyu1998/Gemi2Api-Server) - This project originated from this repository. After extensive refactoring and engineering improvements, it has evolved into an independent project, featuring multi-turn conversation reuse among other enhancements. Special thanks for the inspiration and foundational work provided.
+### Remove the gateway
 
-## Disclaimer
+```bash
+sudo /opt/gemini-fastapi/purge.sh
+```
 
-This project is not affiliated with Google or OpenAI and is intended solely for educational and research purposes. It uses reverse-engineered APIs and may not comply with Google's Terms of Service. Use at your own risk.
+This deletes the service, checkout, active credentials and local gateway state. It leaves system journals, Google account history, the original clone and Pi files in place. To disconnect Pi completely, remove the provider, its two compaction overrides, the extension and the local key. Review any Pi configuration backups separately.
+
+## Credits
+
+Forked from [Nativu5/Gemini-FastAPI](https://github.com/Nativu5/Gemini-FastAPI), built on [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API). See [LICENSE](LICENSE).

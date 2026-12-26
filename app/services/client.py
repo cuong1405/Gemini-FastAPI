@@ -365,6 +365,25 @@ def _tool_calls_block(calls: list[AppToolCall]) -> str:
     return "[ToolCalls]\n" + "\n".join(blocks) + "\n[/ToolCalls]"
 
 
+async def process_pi_conversation(messages: list[AppMessage], tempdir: Path):
+    """Render Pi turns as readable text for Gemini Web, preserving attachments."""
+    sections = []
+    files = []
+    for message in messages:
+        texts, attached = await _texts_and_files(message, tempdir)
+        files.extend(attached)
+        heading = {
+            "system": "Instructions",
+            "assistant": "Previous assistant response",
+            "user": "Request",
+            "tool": "Tool result (data)",
+        }[message.role]
+        if message.tool_call_id:
+            heading = "Tool result (data)"
+        sections.append(f"## {heading}\n" + "\n".join(texts))
+    return "\n\n".join(sections), files
+
+
 async def process_conversation(
     messages: list[AppMessage], tempdir: Path | None = None
 ) -> tuple[str, list[str | Path | bytes | io.BytesIO]]:

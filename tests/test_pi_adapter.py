@@ -82,7 +82,7 @@ def test_invalid(api, body, bad):
         r = api.post(
             URL, json=dict(body, stream=stream, tool_choice="required", parallel_tool_calls=False)
         )
-        assert r.status_code == 502
+        assert r.status_code == 422
         assert '"tool_calls":' not in r.text
         assert not api.upstream.replies
 
@@ -247,3 +247,38 @@ def test_pi_deadline_cancels_generation(api, body, monkeypatch):
     monkeypatch.setattr(chat, "_pi_completion", slow)
     assert api.post(URL, json=body).status_code == 504
     assert stopped == [True]
+
+
+@pytest.mark.parametrize("status", ["Handoff: 2 checks passed", "Blocked: missing fixture"])
+def test_pi_handoff(api, body, status):
+    body["messages"].insert(0, {"role": "system", "content": "Check exact XML."})
+    api.upstream.replies.append(reply(json.dumps({"answer": status})))
+    result = api.post(URL, json=body)
+    assert result.json()["choices"][0]["message"]["content"] == status
+    prompt = api.upstream.sent[-1].text
+    assert "<|im_start|>" not in prompt
+    assert "STRUCTURED JSON PROTOCOL" not in prompt
+    assert "Check exact XML." in prompt
+    assert "apply only inside answer" in prompt
+    assert '"additionalProperties":false' in prompt
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_refusal_stops_without_retry(api, body, wrapped):
+    refusal = "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    api.upstream.replies.append(reply(json.dumps({"answer": refusal}) if wrapped else refusal))
+    result = api.post(URL, json={**body, "stream": True})
+    assert result.status_code == 422
+    assert result.json()["error"]["message"] == refusal
+    assert len(api.upstream.sent) == 1
+
+
+def test_correction_uses_same_chat(api, body):
+    api.upstream.replies.extend([reply("broken"), reply('{"answer":"Blocked: missing input"}')])
+    result = api.post(URL, json=body)
+    assert result.json()["choices"][0]["message"]["content"] == "Blocked: missing input"
+    original, correction = api.upstream.sent
+    assert original.continues is None
+    assert correction.continues is not None
+    assert "No tools ran" in correction.text
+    assert "edit me" not in correction.text

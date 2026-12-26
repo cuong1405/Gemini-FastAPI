@@ -65,9 +65,9 @@ from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
-from app.server.pi_tools import PiTools
+from app.server.pi_tools import PiTools, is_refusal
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
-from app.services.client import process_conversation
+from app.services.client import process_conversation, process_pi_conversation
 from app.services.lmdb import cid_of
 from app.utils import g_config
 from app.utils.config import ChatMode
@@ -852,6 +852,7 @@ async def _send_request(
     stream: bool,
     fresh: bool = False,
     continuation=None,
+    pi_format: bool = False,
     trace: str = "",
 ) -> _Sent:
     """Continue the stored chat that `history` extends, or open a new one, and send the rest.
@@ -927,8 +928,9 @@ async def _send_request(
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
             ) from e
+    render = process_pi_conversation if pi_format else process_conversation
     try:
-        m_input, files = await process_conversation(to_send, tmp_dir)
+        m_input, files = await render(to_send, tmp_dir)
     except ValueError as e:  # an attachment that is refused, or whose data is not valid
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
@@ -963,7 +965,7 @@ async def _send_request(
             logger.warning(
                 "Metadata-backed chat reuse failed; retrying with internal history replay in a fresh chat."
             )
-            m_input, files = await process_conversation(prepared, tmp_dir)
+            m_input, files = await render(prepared, tmp_dir)
             # Built before acquiring, so a replay that needs an upload is not handed to a guest.
             client = await pool.acquire(
                 require_account=bool(files) or len(m_input) > _max_chars_per_request()
@@ -1709,48 +1711,56 @@ async def _pi_completion(
     except ValueError as exc:
         raise HTTPException(400, "Invalid Pi tool history or declaration") from exc
 
+    sent = await _send_request(
+        resolved_model=model,
+        history=messages,
+        prepared=messages,
+        tools=None,
+        tool_choice=None,
+        instructions=None,
+        tmp_dir=tmp_dir,
+        stream=True,
+        fresh=True,
+        pi_format=True,
+        continuation=(cursor, delta) if cursor else None,
+        trace=trace,
+    )
+    transmitted = pi_window.size(delta if sent.continued else messages)
+    used = (cursor.used if sent.continued else 0) + transmitted
+    correction = (
+        "Pi rejected the previous output. No tools ran. Correct it now. "
+        "Return one JSON object following the Pi response protocol. "
+        "Use only declared names and arguments. Omit IDs and Markdown."
+    )
     for attempt in range(2):
-        sent = await _send_request(
-            resolved_model=model,
-            history=messages,
-            prepared=messages,
-            tools=None,
-            tool_choice=None,
-            instructions=None,
-            tmp_dir=tmp_dir,
-            stream=True,
-            fresh=True,
-            continuation=(cursor, delta) if cursor and not attempt else None,
-            trace=trace,
-        )
         # Candidate.text HTML-decodes XML entities. Only text_delta is lossless.
         if isinstance(sent.output, ModelOutput):
             raise HTTPException(502, "Missing raw Gemini stream")
-        parts = []
         try:
-            async for chunk in sent.output:
-                parts.append(chunk.text_delta or "")
+            raw = "".join([chunk.text_delta or "" async for chunk in sent.output])
         except Exception as exc:
             raise HTTPException(502, "Interrupted Gemini tool stream") from exc
+        used += len(raw.encode()) + 80
+        if is_refusal(raw):
+            raise HTTPException(422, raw.strip())
         try:
-            answer, calls = adapter.parse("".join(parts))
+            answer, calls = adapter.parse(raw)
+            if is_refusal(answer):
+                raise HTTPException(422, answer.strip())
             break
         except ToolCallValidationError as exc:
-            if attempt:
-                raise HTTPException(502, str(exc)) from exc
-            # No part of the rejected batch has been emitted to the client.
-            logger.warning("Invalid Pi JSON. Retrying once before emitting any tool calls.")
-            messages = [
-                *logical,
-                AppMessage(
-                    role="user",
-                    content=(
-                        "Correct the output format. Return one JSON object. Each call must contain "
-                        "only name and arguments. Omit call IDs. Follow the declared schemas."
-                    ),
-                ),
-            ]
-            messages = pi_window.window(messages, [*roles, "user"], replay=True)
+            cost = len(correction.encode()) + 80
+            if attempt or not cid_of(sent.session.metadata) or used + cost > pi_window.LIMIT:
+                raise HTTPException(422, str(exc)) from exc
+            logger.warning("{} Invalid Pi JSON. Correcting once in the same chat.", trace)
+            try:
+                sent.output = await _send(sent.session, correction, [], True)
+            except AuthError as error:
+                raise HTTPException(503, "Gemini sign-in expired") from error
+            except Exception as error:
+                raise HTTPException(502, "Gemini correction failed") from error
+            transmitted += cost
+            used += cost
 
     if trace:
         logger.info(
@@ -1761,13 +1771,6 @@ async def _pi_completion(
         )
     sent.persist(answer, calls)
     p, c, total, _ = calculate_usage(logical, answer, calls, None)
-    transmitted = pi_window.size(delta if sent.continued else messages)
-    used = (
-        (cursor.used if sent.continued else 0)
-        + transmitted
-        + sum(len(x.encode()) for x in parts)
-        + 80
-    )
     logger.info(
         "{} Pi continued={} logical_tokens={} sent_bytes={} window_bytes={}",
         trace,
@@ -1889,6 +1892,7 @@ async def create_chat_completion(
     send = _send_request(
         resolved_model=model,
         fresh=pi_summary,
+        pi_format=pi_summary,
         history=msgs if pi_summary else app_messages,
         prepared=msgs,
         tools=request.tools,
