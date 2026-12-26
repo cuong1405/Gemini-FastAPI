@@ -128,6 +128,17 @@ class GeminiClientWrapper(GeminiClient):
         self.language = "en"
         await super()._init_rpc()
 
+    async def _fetch_usage_info(self) -> None:
+        # gemini-webapi 2.1.1 treats permission denied on usage metadata as
+        # a session failure. Require fresh authentication evidence before use.
+        was_available = self.has_account and self.account_status == AccountStatus.AVAILABLE
+        await super()._fetch_usage_info()
+        if was_available and self.signed_out():
+            logger.warning("Usage lookup lost account status. Rechecking Gemini sign-in.")
+            await self._fetch_user_status()
+            if self.account_status == AccountStatus.AVAILABLE:
+                await self._sync_activity()
+
     async def _sync_activity(self) -> None:
         """The library's heartbeat, which it also sends at startup and before every message.
 

@@ -1,4 +1,6 @@
+import asyncio
 import io
+import os
 import reprlib
 import uuid
 from collections.abc import AsyncGenerator, Sequence
@@ -62,6 +64,7 @@ from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
+from app.server.pi_tools import PiTools
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.services.client import process_conversation
 from app.services.lmdb import cid_of
@@ -844,6 +847,8 @@ async def _send_request(
     instructions: list[str] | None,
     tmp_dir: Path,
     stream: bool,
+    fresh: bool = False,
+    trace: str = "",
 ) -> _Sent:
     """Continue the stored chat that `history` extends, or open a new one, and send the rest.
 
@@ -865,7 +870,7 @@ async def _send_request(
     if not without_system:
         system_prompt = None  # a request that is only a system prompt keeps it as its message
     needs_upload = _requires_upload(prepared)
-    found = await _find_reusable_session(resolved_model, prepared, needs_upload)
+    found = None if fresh else await _find_reusable_session(resolved_model, prepared, needs_upload)
 
     if found:
         session, remain, stored_conv = found
@@ -908,7 +913,17 @@ async def _send_request(
             f"Client ID: {client.id}, Input length: {len(m_input)}, files count: {len(files)}"
         )
         try:
-            output = await _send(session, m_input, files, stream)
+            if trace:
+                logger.info("{} client acquired, starting Gemini send", trace)
+            try:
+                output = await _send(session, m_input, files, stream)
+            finally:
+                if trace:
+                    logger.info(
+                        "{} send exited, conversation_id_present={}",
+                        trace,
+                        bool(cid_of(session.metadata)),
+                    )
         except ModelInvalidError:
             if stored_conv is None:
                 raise
@@ -1609,6 +1624,135 @@ async def list_models():
     return ModelListResponse(data=models)
 
 
+_PI_CANCEL_GRACE = 2.0
+
+
+async def _pi_probe(
+    raw: Request, request: ChatCompletionRequest, model: str, tmp_dir: Path, trace: str
+):
+    """Bound smoke requests even when the upstream library performs its own retries."""
+    logger.info("{} received model={}", trace, model)
+    task = asyncio.create_task(_pi_completion(request, model, tmp_dir, trace))
+    deadline = asyncio.get_running_loop().time() + 150
+    try:
+        while not task.done():
+            if await raw.is_disconnected():
+                logger.warning("{} client disconnected", trace)
+                raise HTTPException(499, "Smoke client disconnected")
+            if asyncio.get_running_loop().time() >= deadline:
+                logger.warning("{} gateway deadline exceeded", trace)
+                raise HTTPException(504, "Smoke gateway deadline exceeded")
+            await asyncio.wait([task], timeout=0.5)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            # curl_cffi may still be waiting for a stalled HTTP stream in aclose().
+            _, pending = await asyncio.wait([task], timeout=_PI_CANCEL_GRACE)
+            if pending:
+                logger.warning("{} interrupting stalled transport cleanup", trace)
+                task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        logger.info("{} finished", trace)
+
+
+async def _pi_completion(
+    request: ChatCompletionRequest, model: str, tmp_dir: Path, trace: str = ""
+):
+    try:
+        adapter = PiTools(request)
+        messages = adapter.prepare(convert_to_app_messages(request.messages))
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid Pi tool history or declaration") from exc
+
+    for attempt in range(2):
+        sent = await _send_request(
+            resolved_model=model,
+            history=messages,
+            prepared=messages,
+            tools=None,
+            tool_choice=None,
+            instructions=None,
+            tmp_dir=tmp_dir,
+            stream=True,
+            fresh=True,
+            trace=trace,
+        )
+        # Candidate.text HTML-decodes XML entities. Only text_delta is lossless.
+        if isinstance(sent.output, ModelOutput):
+            raise HTTPException(502, "Missing raw Gemini stream")
+        parts = []
+        try:
+            async for chunk in sent.output:
+                parts.append(chunk.text_delta or "")
+        except Exception as exc:
+            raise HTTPException(502, "Interrupted Gemini tool stream") from exc
+        try:
+            answer, calls = adapter.parse("".join(parts))
+            break
+        except ToolCallValidationError as exc:
+            if attempt:
+                raise HTTPException(502, str(exc)) from exc
+            # No part of the rejected batch has been emitted to the client.
+            logger.warning("Invalid Pi JSON. Retrying once before emitting any tool calls.")
+            messages = [
+                *messages,
+                AppMessage(
+                    role="user",
+                    content=(
+                        "Correct the output format. Return one JSON object. Each call must contain "
+                        "only name and arguments. Omit call IDs. Follow the declared schemas."
+                    ),
+                ),
+            ]
+
+    if trace:
+        logger.info(
+            "{} validated calls={} conversation_id_present={}",
+            trace,
+            len(calls),
+            bool(cid_of(sent.session.metadata)),
+        )
+    sent.persist(answer, calls)
+    p, c, total, _ = calculate_usage(messages, answer, calls, None)
+    usage = {"prompt_tokens": p, "completion_tokens": c, "total_tokens": total}
+    meta = {
+        "id": f"chatcmpl-{uuid.uuid4()}",
+        "model": request.model,
+        "created": int(datetime.now(tz=UTC).timestamp()),
+    }
+    finish = "tool_calls" if calls else "stop"
+    message = {"role": "assistant", "content": answer or None}
+    if calls:
+        message["tool_calls"] = [call.model_dump() for call in calls]
+    if not request.stream:
+        return {
+            **meta,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": usage,
+        }
+
+    async def events():
+        if calls:
+            message.pop("content")
+            message["tool_calls"] = [
+                dict(call.model_dump(), index=i) for i, call in enumerate(calls)
+            ]
+        for delta, reason in [(message, None), ({}, finish)]:
+            event = {
+                **meta,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }
+            if reason:
+                event["usage"] = usage
+            yield f"data: {orjson.dumps(event).decode()}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
 @router.post("/v1/chat/completions")
 async def create_chat_completion(
     request: ChatCompletionRequest,
@@ -1633,6 +1777,20 @@ async def create_chat_completion(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     extra_instr = [structured_requirement.instruction] if structured_requirement else None
+
+    if (
+        os.getenv("GEMINI_PI_TOOLS") == "1"
+        and request.tools
+        and request.tool_choice != "none"
+        and not structured_requirement
+    ):
+        if probe_id := raw_request.headers.get("X-Pi-Smoke"):
+            try:
+                trace = f"pi-smoke:{uuid.UUID(probe_id)}"
+            except ValueError as exc:
+                raise HTTPException(400, "Expected UUID smoke ID") from exc
+            return await _pi_probe(raw_request, request, model, tmp_dir, trace)
+        return await _pi_completion(request, model, tmp_dir)
 
     app_messages = convert_to_app_messages(request.messages)
     msgs = _prepare_messages_for_model(
