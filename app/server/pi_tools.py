@@ -17,6 +17,11 @@ from app.utils.helper import (
     text_from_message,
 )
 
+NEXT_ACTION = (
+    "Pi executed these calls on the VPS. Use the results. Ignore Gemini's native tools. "
+    "Request the next call or finish as instructed. JSON only. Cite actual errors."
+)
+
 
 def encode(obj):
     return orjson.dumps(obj).decode()
@@ -66,7 +71,7 @@ class PiTools:
             "Pi response protocol",
             "Return exactly one JSON object. No Markdown, code fences or surrounding prose.",
             'To act: {"calls":[{"name":"FUNCTION","arguments":{}}]}',
-            "Use declared names and schemas. Omit IDs. Pi executes calls. Wait for results.",
+            "Pi executes declared calls on the VPS. Ignore Gemini's native tools. Follow schemas. Omit IDs. Wait for results.",
             "Return one call only." if not self.parallel else "Batch only independent calls.",
             "Return calls only."
             if self.required

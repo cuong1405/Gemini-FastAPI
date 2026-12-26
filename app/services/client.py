@@ -381,6 +381,10 @@ async def process_pi_conversation(messages: list[AppMessage], tempdir: Path):
         if message.tool_call_id:
             heading = "Tool result (data)"
         sections.append(f"## {heading}\n" + "\n".join(texts))
+    if messages and messages[-1].tool_call_id:
+        from app.server.pi_tools import NEXT_ACTION
+
+        sections.append("## Next action\n" + NEXT_ACTION)
     return "\n\n".join(sections), files
 
 

@@ -42,6 +42,7 @@ def test_history(api, body):
     assert sent.continues is None
     assert all(c["id"] in sent.text for c in calls)
     assert "fixture result" in sent.text
+    assert sent.text.count("## Next action") == 1
     assert "[ToolCalls]" not in sent.text
     api.upstream.replies.append(reply('{"answer":"ok"}'))
     body["messages"] = [{"role": "user", "content": "compacted summary"}]
@@ -181,6 +182,7 @@ def test_pi_cursor(api, body, change):
     assert (sent.continues is not None) == (change == "append")
     assert "result" in sent.text
     assert "end" in sent.text
+    assert "Pi executed these calls on the VPS" in sent.text.split("## Next action")[-1]
     if change == "append":
         assert "edit me" not in sent.text
     if change == "large":
@@ -198,6 +200,7 @@ def test_pi_summary(api, body):
     assert len(sent) < 73728
     assert "start" in sent
     assert "finish" in sent
+    assert "## Next action" not in sent
 
 
 def test_large_replay_leaves_room_for_tool_results(api, body):

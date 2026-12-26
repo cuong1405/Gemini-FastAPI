@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException
 
 from app.models import AppMessage, ConversationInStore
+from app.server.pi_tools import NEXT_ACTION
 from app.utils.helper import text_from_message
 
 LIMIT = 24576 * 3
@@ -17,7 +18,13 @@ MIN_HISTORY = 12 * 1024
 
 
 def size(messages):
-    return sum(80 + len(text_from_message(m).encode()) for m in messages)
+    total = 0
+    last = None
+    for last in messages:
+        total += 80 + len(text_from_message(last).encode())
+    if last and last.tool_call_id:
+        total += len(NEXT_ACTION.encode()) + 32
+    return total
 
 
 def digest(messages):
