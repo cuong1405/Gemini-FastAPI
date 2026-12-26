@@ -5,6 +5,7 @@ import io
 import itertools
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ import gemini_webapi.client as webapi_client
 import orjson
 from curl_cffi.requests import Cookies, Response
 from gemini_webapi import GeminiClient
-from gemini_webapi.constants import GRPC, AccountStatus
+from gemini_webapi.constants import GRPC, AccountStatus, Endpoint, Headers
 from gemini_webapi.exceptions import AuthError
 from gemini_webapi.types import AvailableModel, Gem, RPCData
 from loguru import logger
@@ -89,6 +90,8 @@ class GeminiClientWrapper(GeminiClient):
             self.cookies = _cookie_jar(cookies)
         self.id = client_id
         self._initialized = False
+        self._rotation_due: float | None = None
+        self._rotation_lock = asyncio.Lock()
         # Chat id of the last conversation this client opened, its kind unverified. Google closes
         # an ephemeral window as soon as another conversation is created, so for those chats this
         # is the only cid still continuable. A cid from before a restart cannot pass for one: the
@@ -124,6 +127,75 @@ class GeminiClientWrapper(GeminiClient):
             self._initialized = False
             logger.exception(f"Failed to initialize GeminiClient {self.id}")
             raise
+
+    async def start_auto_refresh(self) -> None:
+        """Keep the signed-in client's deadline across webapi transport restarts."""
+        if not self.has_account or os.getenv("GEMINI_PI_TOOLS") != "1":
+            await super().start_auto_refresh()
+            return
+
+        interval = max(60, self.refresh_interval)
+        if self._rotation_due is None:
+            self._rotation_due = time.monotonic() + interval
+        while self._running:
+            await asyncio.sleep(max(0, self._rotation_due - time.monotonic()))
+            async with self._lock, self._rotation_lock:
+                if not self._running:
+                    return
+                if not self._check_account_status():
+                    self._rotation_due = time.monotonic() + 60
+                    continue
+                delay = await self._rotate_session(interval)
+                self._rotation_due = time.monotonic() + delay
+
+    async def _rotate_session(self, interval: float) -> float:
+        # webapi 2.1.1 close() also writes the cache. Its mtime cannot tell us
+        # when RotateCookies was contacted. Use the live jar and the same RPC.
+        session = self._live_client
+
+        def timestamp_cookie():
+            return next(
+                (c.value for c in session.cookies.jar if c.name == "__Secure-1PSIDTS"), None
+            )
+
+        before = timestamp_cookie()
+        try:
+            response = await session.post(
+                url=Endpoint.ROTATE_COOKIES,
+                headers=Headers.ROTATE_COOKIES.value,
+                data='[000,"-0000000000000000000"]',
+                timeout=15,
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                logger.warning(
+                    "Gemini rotation HTTP {}. No renewal confirmed.", response.status_code
+                )
+                return interval if response.status_code in (401, 403, 429) else 60
+            after = timestamp_cookie()
+            if not after or after == before:
+                logger.warning("Gemini rotation HTTP 200. Timestamp cookie unchanged.")
+                return interval
+            webapi_client.save_cookies(session.cookies, False)
+            logger.info("Gemini rotation HTTP 200. Timestamp cookie changed and saved.")
+            return interval
+        except Exception as exc:
+            logger.warning("Gemini rotation failed ({}). Retry in 60s.", type(exc).__name__)
+            return 60
+
+    async def close(self, delay: float = 0) -> None:
+        # close() cancels the background task and snapshots the jar. Let an
+        # in-flight rotation finish first, including on a library-internal retry.
+        if delay:
+            await asyncio.sleep(delay)
+        async with self._rotation_lock:
+            if self._running and self.has_account:
+                caller = sys._getframe(1)
+                logger.info(
+                    "Gemini transport close at {}:{}", caller.f_code.co_name, caller.f_lineno
+                )
+                del caller
+            await super().close()
 
     async def _init_rpc(self) -> None:
         # Signed in with a browser's full cookies, Gemini answers in the account's language, and

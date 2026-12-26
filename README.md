@@ -24,7 +24,7 @@ bash scripts/pi/setup_gemini_gateway.sh
 sudo /opt/gemini-fastapi/login.py
 ```
 
-The installer creates a separate, pinned checkout under `/opt` and starts in guest mode. For sign-in, open Gemini in a signed-in browser, inspect a request to `gemini.google.com` in the Network panel and copy its **Cookie request header**. Paste the single line into the editor opened by `login.py`, save and exit. Wait for `Signed-in gateway healthy.` The helper restarts the service and restores the previous configuration if the health check fails.
+The installer creates a separate, pinned checkout under `/opt` and starts in guest mode. For sign-in, sign in to Gemini in a separate private window, inspect a request to `gemini.google.com` in the Network panel and copy its **Cookie request header**. Close that window without signing out so the browser stops rotating the same cookies. Paste the single line into the editor opened by `login.py`, save and exit. Wait for `Signed-in gateway healthy.` The helper restarts the service and restores the previous configuration if the health check fails.
 
 Keep the Google cookies on the gateway. Never paste them into Pi, shell arguments, logs or Git. The gateway sends prompts and tool output to Google. Only use it with material you can share there.
 
@@ -52,6 +52,14 @@ fi
 ```
 
 Pi reads this local API key when it connects. The Google session stays in the service configuration.
+
+For signed-in Pi clients, the gateway schedules cookie rotation every 600 seconds by default. Reconnecting the Gemini client preserves the deadline. Restarting the service resets it. A cache write on disconnect does not count as renewal. Inspect rotation outcomes without printing cookies.
+
+```bash
+sudo journalctl -u gemini-fastapi --since '30 minutes ago' -g 'Gemini rotation|Gemini transport close'
+```
+
+A changed timestamp cookie confirms rotation. HTTP 200 alone does not. Google can still revoke a session. If sign-in fails, use the login helper again.
 
 ### 2. Register the provider
 
