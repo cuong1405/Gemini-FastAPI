@@ -283,5 +283,7 @@ def test_correction_uses_same_chat(api, body):
     original, correction = api.upstream.sent
     assert original.continues is None
     assert correction.continues is not None
-    assert "No tools ran" in correction.text
+    assert "Earlier results stand" in correction.text
+    assert "calls" in correction.text
+    assert "Never report a format error" in correction.text
     assert "edit me" not in correction.text

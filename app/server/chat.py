@@ -1728,9 +1728,10 @@ async def _pi_completion(
     transmitted = pi_window.size(delta if sent.continued else messages)
     used = (cursor.used if sent.continued else 0) + transmitted
     correction = (
-        "Pi rejected the previous output. No tools ran. Correct it now. "
-        "Return one JSON object following the Pi response protocol. "
-        "Use only declared names and arguments. Omit IDs and Markdown."
+        "Retry ONLY the rejected reply. Its calls never ran. Earlier results stand. "
+        "Continue the assignment now. Return one JSON object. No Markdown or IDs. "
+        'Work pending? Send {"calls":[{"name":"FUNCTION","arguments":{}}]} using the declared schema. '
+        "Never report a format error or unfinished work as a blocker."
     )
     for attempt in range(2):
         # Candidate.text HTML-decodes XML entities. Only text_delta is lossless.
