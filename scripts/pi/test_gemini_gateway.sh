@@ -104,9 +104,9 @@ for (const id of process.argv.slice(1)) {
     if (editId && editId!==toolCallId) {
       context.messages.push({role:"toolResult",toolCallId:editId,toolName:"edit",isError:false,timestamp:Date.now(),
         content:[{type:"text",text:"Edit succeeded."}]});
-      const expected="Handoff: XML title updated.";
+      const expected="XML title updated.";
       context.messages.push(user("Done. No more calls. Set answer to exactly "+expected));
-      await step(context,null,expected,"handoff");
+      await step(context,null,expected,"answer");
     }
     if (editId===toolCallId) {
       console.error(id,"FAIL reused tool call ID");

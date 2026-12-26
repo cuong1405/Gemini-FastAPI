@@ -253,8 +253,8 @@ def test_pi_deadline_cancels_generation(api, body, monkeypatch):
     assert stopped == [True]
 
 
-@pytest.mark.parametrize("status", ["Handoff: 2 checks passed", "Blocked: missing fixture"])
-def test_pi_handoff(api, body, status):
+@pytest.mark.parametrize("status", ["2 checks passed", "Missing fixture"])
+def test_pi_final_answer(api, body, status):
     body["messages"].insert(0, {"role": "system", "content": "Check exact XML."})
     api.upstream.replies.append(reply(json.dumps({"answer": status})))
     result = api.post(URL, json=body)
@@ -264,7 +264,9 @@ def test_pi_handoff(api, body, status):
     assert "STRUCTURED JSON PROTOCOL" not in prompt
     assert "Check exact XML." in prompt
     assert "No direct access to Pi tools, files or Odoo" in prompt
-    assert "apply only inside answer" in prompt
+    assert "Never mix calls and answer" in prompt
+    assert "Handoff:" not in prompt
+    assert "Blocked:" not in prompt
     assert '"additionalProperties":false' in prompt
 
 
@@ -279,14 +281,14 @@ def test_refusal_stops_without_retry(api, body, wrapped):
 
 
 def test_correction_uses_same_chat(api, body):
-    api.upstream.replies.extend([reply("broken"), reply('{"answer":"Blocked: missing input"}')])
+    api.upstream.replies.extend([reply("broken"), reply('{"answer":"Missing input"}')])
     result = api.post(URL, json=body)
-    assert result.json()["choices"][0]["message"]["content"] == "Blocked: missing input"
+    assert result.json()["choices"][0]["message"]["content"] == "Missing input"
     original, correction = api.upstream.sent
     assert original.continues is None
     assert correction.continues is not None
     assert "No direct access to Pi tools, files or Odoo" in correction.text
     assert "Earlier results stand" in correction.text
     assert "calls" in correction.text
-    assert "Never report a format error" in correction.text
+    assert "Preserve the intended action or answer" in correction.text
     assert "edit me" not in correction.text

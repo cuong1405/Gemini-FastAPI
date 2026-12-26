@@ -99,16 +99,9 @@ Merge the `gemini-web` entry into `~/.pi/agent/models.json`. Keep other provider
 }
 ```
 
-### 3. Configure compaction
+### 3. Use native Pi compaction
 
-Run the companion helper after the provider exists. It reads both JSON files, backs them up once with the suffix `.before-gemini-128k` and updates the two Gemini models. It preserves other providers' settings.
-
-```bash
-test -e ~/.pi/agent/settings.json || printf '{}\n' > ~/.pi/agent/settings.json
-python3 ~/pi-odoo-agent/tools/configure_gemini_web.py
-```
-
-The helper sets `reserveTokens` to 16,384 and `keepRecentTokens` to 20,000 under `compaction.modelOverrides` for each model. Leave automatic compaction enabled. Restart Pi and resume the existing session. Select `/model gemini-web/gemini-helium` or `/model gemini-web/gemini-auto`. The footer should show **131k**.
+Keep automatic compaction enabled. The companion installer uses Pi defaults. Use a normal prompt. After investigation Gemini calls `odoo_compact` to start work. Pi compacts again for independent review and any fixes. Select `/model gemini-web/gemini-auto` or `/model gemini-web/gemini-helium`. The footer should show **131k**.
 
 ## Verify a tool round trip
 
@@ -124,7 +117,7 @@ Look for **read PASS**, **edit-after-read PASS** and **handoff PASS** on the sam
 ## How tool calls and context work
 
 - **Tool calls.** With `GEMINI_PI_TOOLS=1`, [chat.py](app/server/chat.py) and [pi_tools.py](app/server/pi_tools.py) translate Pi's function declarations into a JSON protocol. The gateway buffers and validates the entire answer, requests at most one correction in the same chat and returns OpenAI tool calls. Recognized refusals surface as HTTP 422 without a correction. Pi executes them and supplies the results.
-- **Final answers.** Gemini sends one object such as `{"answer":"Blocked: missing fixture"}`. Pi receives only the text inside `answer`. Use `calls` while working. Never combine calls and a final status.
+- **Final answers.** Gemini sends one object such as `{"answer":"Tests passed."}`. Pi receives only the text inside `answer`. Use `calls` while working. Never combine calls and a final answer.
 - **Incremental requests.** The extension derives a key from Pi's session, model and latest compaction. The gateway sends only the appended messages when the previous transcript matches exactly, the chat is reusable and the delta fits. A changed prefix, expired cursor or service restart triggers a fresh replay. Cursors live in memory for up to 30 minutes, with at most 128 entries.
 - **Bounded replay.** [pi_window.py](app/server/pi_window.py) estimates a 24,576-token budget using 73,728 bytes including estimated message overhead. Fresh tool conversations target half that budget (36,864 bytes) to leave room for follow-ups. Large system instructions or tool batches can raise the target up to the full budget. The gateway keeps system instructions, prioritizes user instructions and recent exchanges, and groups calls with results. Oversized text can lose its middle. Omission markers tell Pi when to reread source ranges. An oversized system prompt or tool batch can return HTTP 413.
 - **Compaction.** Tool requests report estimated usage for the logical history even when the gateway sends a delta. The `X-Pi-Web` header also bounds tool-free summary requests. A summary can therefore omit older details. Keep requirements and verification evidence in files that Pi can reread.
@@ -186,7 +179,7 @@ A Git update leaves the installed helper copies, systemd unit, virtual environme
 sudo /opt/gemini-fastapi/purge.sh
 ```
 
-This deletes the service, checkout, active credentials and local gateway state. It leaves system journals, Google account history, the original clone and Pi files in place. To disconnect Pi completely, remove the provider, its two compaction overrides, the extension and the local key. Review any Pi configuration backups separately.
+This deletes the service, checkout, active credentials and local gateway state. It leaves system journals, Google account history, the original clone and Pi files in place. To disconnect Pi completely, remove the provider, the extension and the local key. Review any Pi configuration backups separately.
 
 ## Credits
 

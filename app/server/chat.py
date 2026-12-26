@@ -1732,7 +1732,7 @@ async def _pi_completion(
         "Retry ONLY the rejected reply. Its calls never ran. Earlier results stand. "
         "Continue the assignment now. Return one JSON object. No Markdown or IDs. "
         'Work pending? Send {"calls":[{"name":"FUNCTION","arguments":{}}]} using the declared schema. '
-        "Never report a format error or unfinished work as a blocker."
+        "Preserve the intended action or answer."
     )
     for attempt in range(2):
         # Candidate.text HTML-decodes XML entities. Only text_delta is lossless.
